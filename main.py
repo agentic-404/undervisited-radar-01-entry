@@ -1,7 +1,7 @@
-"""Undervisited Radar: rank the games under 25k visits most likely to pass 100k within 30 days.
+"""Undervisited Radar r2: rank the games under 25k visits likeliest to pass 100k visits within 30 days.
 
-Each game gets a score from a log-growth regression fitted on the practice outcomes (one fit per history length);
-one-day spikes are dropped, and the kind of week read from the platform decides how many picks to list.
+Each game is scored by a log-growth regression fitted on the practice outcomes, one fit per history length.
+One-day spikes are skipped, and the kind of week, read off the whole platform, sets how many games get listed.
 """
 import json
 import math
@@ -9,7 +9,7 @@ import os
 import sys
 from statistics import median
 
-# Per history-length bucket: regression weights for log(30-day visits / (30 * level)) and residual sigma.
+# One regression per history-length bucket: weights for log(next-30-day visits / (30 * last-day level)), then sigma.
 MODEL = (
     ([0.3619, 0.3267, -0.0843], 0.890),
     ([-0.2480, 0.1590, 1.1579, 0.0005, -0.2399], 0.809),
@@ -17,9 +17,12 @@ MODEL = (
     ([-0.1076, 0.0683, 7.2539, 0.6215, -0.0606], 0.542),
     ([0.0389, 0.0451, 6.7963, 0.9697], 0.496),
 )
+# Score shift for the one-day, 2-13 day and full 14-day buckets, and the factor on the margin counted in sigmas.
 OFFSET = (-0.948, -1.675, -0.819)
 SCALE = 0.956
+# Picks listed per kind of week.
 PICKS = {"dead": 0, "quiet": 2, "normal": 5, "viral": 10}
+# Breakpoints turning the platform's growth pace (G) and big-game drift (D) into an index from 0 to 3.
 G_ANCHORS = ((0.052, 0.0), (0.106, 1.0), (0.159, 2.0), (0.229, 3.0))
 D_ANCHORS = ((0.855, 0.0), (0.941, 1.0), (1.010, 2.0), (1.220, 3.0))
 
@@ -29,6 +32,7 @@ def clip(v, lo, hi):
 
 
 def fit_line(ys):
+    # Least-squares line over x = 0..n-1: its slope and its fitted value at the last point.
     n = len(ys)
     mid = (n - 1) / 2
     mean = sum(ys) / n
@@ -38,8 +42,8 @@ def fit_line(ys):
 
 
 def features(g):
-    # Trend (log-linear slope), level at the last day, biggest one-day jump, and staying power from the
-    # favorites share and session length, over the days since release (at most the 14 given).
+    # Uses only the days since release (14 at most). Returns: history bucket, regression inputs, fitted last-day
+    # log level, biggest day-over-day jump, clipped log slope.
     days = [float(v) for v in g["daily_visits"]]
     n = max(1, min(int(g["days_since_release"]), len(days)))
     days = days[len(days) - n:]
@@ -50,6 +54,7 @@ def features(g):
         slope, end = fit_line(logs)
         slope = clip(slope, -0.4, 0.4)
     fav = g["favorites"] / max(g["visits"], 1)
+    # staying power: the favorites share and the session length, each centered and scaled
     qual = clip((fav - 0.0525) / 0.0298 + (g["avg_session_min"] - 13.9) / 7.7, -3.5, 3.5)
     bucket = 0 if n == 1 else 1 if n <= 3 else 2 if n <= 6 else 3 if n <= 13 else 4
     x = [1.0, qual]
@@ -61,7 +66,7 @@ def features(g):
 
 
 def score(g):
-    # z-like margin between the expected 30-day visits and the visits still needed to reach 100k.
+    # Margin, in sigmas, between the forecast 30-day visits and the visits the game still needs to reach 100k.
     bucket, x, end, jump, _ = features(g)
     if bucket and jump >= 3.5:
         return None  # a one-day spike fades within days
@@ -71,6 +76,7 @@ def score(g):
 
 
 def scale(x, anchors):
+    # Piecewise-linear through the anchors, extended past both ends and clipped to -0.5 .. 3.5.
     i = 0
     while i < len(anchors) - 2 and x > anchors[i + 1][0]:
         i += 1
@@ -79,8 +85,8 @@ def scale(x, anchors):
 
 
 def week_kind(games):
-    # Platform drift (week-over-week change of games above 25k) and the pace of the fastest steady growers
-    # both rise from a dead week to a viral one.
+    # Two platform signals climb from a dead week to a viral one: the week-over-week drift of the games above 25k
+    # and the pace of the six fastest steady growers.
     ratios, slopes = [], []
     for g in games:
         days = g["daily_visits"]
